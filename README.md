@@ -67,32 +67,29 @@ Model serving, streaming inference, batching/scheduling, caching, backpressure, 
 
 ### Sistema
 
+```mermaid
+flowchart TB
+    cli["Cliente HTTP/WS"] --> app["FastAPI app"]
+    app -->|"cache hit"| ret["Retorna direto<br/>(sem forward pass)"]
+    app -->|"cache miss"| adm["AdmissionController"]
+    adm -->|"reject"| r429["HTTP 429 imediato<br/>(backpressure)"]
+    adm -->|"admit"| bat["DynamicBatcher"]
+    bat --> model["ModelBackend<br/>TinyCNN em CUDA/CPU"]
+    subgraph obs["Observabilidade"]
+        met["Métricas Prometheus"] -->|"/metrics"| prom["Prometheus (scrape)"] --> graf["Grafana"]
+    end
+    model --> met
+    adp["adapters/triton_vllm<br/>(Triton e vLLM)"] -.-> model
 ```
-Cliente HTTP/WS
-      │
-      ▼
-FastAPI app (inference_service/app.py)
-      │  hash do input → cache hit? ─── sim ──► retorna direto (sem forward pass)
-      ▼ não
-AdmissionController (inference_service/admission.py)
-      │  capacity? -> admit : reject (decisão pura, testável isolada)
-      ▼ admit                              ▼ reject
-DynamicBatcher (inference_service/batching.py)      HTTP 429 imediato (backpressure real)
-      │  asyncio.Queue + cancelamento real
-      │  (request cancelado nunca é empilhado no tensor)
-      │  agrupa N requests em até max_wait_ms / max_batch_size
-      ▼
-ModelBackend (inference_service/model.py) — TinyCNN real em CUDA/CPU
-      │
-      ▼
-Prometheus metrics (inference_service/metrics.py + gpu_telemetry.py)
-      │
-      ▼ /metrics
-Prometheus (scrape real) ──► Grafana (dashboard provisionado)
 
-adapters/triton_vllm/ — clientes HTTP reais para Triton (KServe v2) e vLLM (OpenAI-compatible)
-                         (sem backend real disponível nesta sessão — ver Limitações)
-```
+| Componente | Arquivo | Papel |
+|---|---|---|
+| FastAPI app | `inference_service/app.py` | calcula o hash do input; em cache hit retorna direto, sem forward pass |
+| AdmissionController | `inference_service/admission.py` | `capacity? -> admit : reject` (decisão pura, testável isolada); reject = HTTP 429 imediato (backpressure real) |
+| DynamicBatcher | `inference_service/batching.py` | `asyncio.Queue` + cancelamento real (request cancelado nunca é empilhado no tensor); agrupa N requests em até `max_wait_ms` / `max_batch_size` |
+| ModelBackend | `inference_service/model.py` | TinyCNN real em CUDA/CPU |
+| Métricas | `inference_service/metrics.py` + `gpu_telemetry.py` | expostas em `/metrics`, raspadas pelo Prometheus e exibidas no Grafana (dashboard provisionado) |
+| Adapters | `adapters/triton_vllm/` | clientes HTTP reais para Triton (KServe v2) e vLLM (OpenAI-compatible); sem backend real disponível nesta sessão — ver Limitações |
 
 ### Microarquitetura — módulos
 
@@ -130,12 +127,15 @@ adapters/triton_vllm/ — clientes HTTP reais para Triton (KServe v2) e vLLM (Op
 
 ### Fluxo ponta a ponta (texto)
 
-```
-cliente --POST /infer--> app.py --cache miss--> AdmissionController.decide()
-   --admit--> DynamicBatcher.submit() --fila asyncio--> worker drena até
-   max_batch_size OU max_wait_ms --> filtra cancelados --> model_backend.infer_batch()
-   (1 forward pass para N requests) --> resultado --> cache.set() --> resposta ao cliente
-   --> métricas Prometheus atualizadas --> scrape por Prometheus --> painel Grafana
+```mermaid
+flowchart LR
+    c["Cliente"] -->|"POST /infer"| app["app.py"]
+    app -->|"cache miss"| adm["AdmissionController.decide()"]
+    adm -->|"admit"| sub["DynamicBatcher.submit()"]
+    sub -->|"fila asyncio"| w["Worker drena<br/>max_batch_size ou max_wait_ms"]
+    w --> f["Filtra cancelados"] --> inf["infer_batch()<br/>1 forward pass p/ N"]
+    inf --> cs["cache.set()"] --> resp["Resposta ao cliente"]
+    resp --> m["Métricas Prometheus"] --> g["Prometheus → Grafana"]
 ```
 
 ## 🧠 Verificação / Modelagem
@@ -278,23 +278,25 @@ Relatório de capacity sweep machine-generated: `loadtest/reports/capacity-sweep
 
 ## 🔭 Visão de Longo Prazo
 
+```mermaid
+flowchart TB
+    mvp["MVP"] --> v02["Aprofundamento (v0.2.0)"]
+    v02 --> v03["V0.3 — AQUI (v0.3.0)"]
+    v03 --> m45["M4/M5 — vLLM e Triton reais"]
+    m45 --> v2a["V2 — TensorRT + CUDA Graphs"]
+    v2a --> v2b["V2 — Multi-worker"]
+    v2b --> v3["V3 — Multi-GPU + streaming"]
 ```
-MVP (serving + batching + cache + backpressure)
-      ↓
-Aprofundamento (admission control explícito + cancelamento real +
-                 telemetria GPU real + observability validada +
-                 capacity planning medido)                                [v0.2.0]
-      ↓
-V0.3 — backends plugáveis + geração de texto + quantização real medida   [AQUI — v0.3.0]
-      ↓
-M4/M5 — vLLM real (imagem Docker pendente) e Triton real
-      ↓
-V2 — TensorRT + CUDA Graphs (atacar o knee de latência medido)
-      ↓
-V2 — orquestração multi-worker (Ray / Kubernetes GPU, autoscaling por profundidade de fila)
-      ↓
-V3 — multi-GPU/NCCL + streaming de áudio em tempo real (WebRTC/RTP/SIP) como caso de uso adicional
-```
+
+| Etapa | Escopo |
+|---|---|
+| MVP | serving + batching + cache + backpressure |
+| Aprofundamento `[v0.2.0]` | admission control explícito + cancelamento real + telemetria GPU real + observability validada + capacity planning medido |
+| V0.3 `[AQUI — v0.3.0]` | backends plugáveis + geração de texto + quantização real medida |
+| M4/M5 | vLLM real (imagem Docker pendente) e Triton real |
+| V2 — TensorRT + CUDA Graphs | atacar o knee de latência medido |
+| V2 — Multi-worker | orquestração multi-worker (Ray / Kubernetes GPU, autoscaling por profundidade de fila) |
+| V3 | multi-GPU/NCCL + streaming de áudio em tempo real (WebRTC/RTP/SIP) como caso de uso adicional |
 
 ## 🗺️ Roadmap
 
@@ -389,11 +391,11 @@ RealTime-ML-Inference-Lab/
 │   ├── model.py                # TinyCNN (PyTorch real, device CUDA/CPU automático)
 │   ├── cache.py                 # Cache LRU por hash SHA-256 do input
 │   ├── admission.py              # AdmissionController — decisão pura de admissão
-│   ├── batching.py                 # DynamicBatcher — fila asyncio, batching, cancelamento real
+│   ├── batching.py                 # DynamicBatcher: fila, batching, cancelamento
 │   ├── gpu_telemetry.py              # Leitura real de VRAM/utilização da GPU
 │   ├── metrics.py                     # Métricas Prometheus
 │   └── app.py                          # FastAPI app (HTTP + WebSocket)
-├── adapters/triton_vllm/      # clientes HTTP reais para Triton (KServe v2) e vLLM (OpenAI-compatible)
+├── adapters/triton_vllm/      # clientes HTTP Triton (KServe v2) e vLLM
 ├── loadtest/
 │   ├── load_test.py            # gerador de carga real + concurrency sweep
 │   └── reports/                  # relatórios machine-generated (JSON + MD)
